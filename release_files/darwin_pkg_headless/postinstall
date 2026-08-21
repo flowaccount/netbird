@@ -1,0 +1,26 @@
+#!/bin/bash
+# Installed by the FlowAccount HEADLESS NetBird .pkg. Registers and starts the daemon.
+#
+# netbird ships `service install` which writes the launchd plist itself, so we
+# call that rather than hand-rolling a plist that would drift from upstream.
+set -euo pipefail
+
+BIN=/usr/local/bin/netbird
+[ -x "$BIN" ] || { echo "netbird binary missing at $BIN"; exit 1; }
+
+# Idempotent: a reinstall or upgrade must not fail because the service exists.
+"$BIN" service uninstall >/dev/null 2>&1 || true
+"$BIN" service install
+
+# Do NOT `netbird up` here. Joining the mesh needs a setup key, and baking one
+# into a package would make it a reusable bearer credential shipped to every
+# machine. Enrolment is a separate, per-host step — see
+# docs/workloads/netbird-client.md in flowaccount.infrastructure.
+"$BIN" service start >/dev/null 2>&1 || true
+
+exit 0
+
+# NOTE: this is the HEADLESS variant. Upstream's release_files/darwin_pkg/
+# scripts install /Applications/NetBird.app and launch the UI — correct for a
+# laptop, wrong for mm-1/2/3 and ryzen, which have no console user. This
+# package installs the daemon only.

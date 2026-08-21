@@ -1,0 +1,178 @@
+# FlowAccount release pipeline for the NetBird fork.
+#
+# WHY THIS EXISTS
+#   Upstream builds its published packages outside this repository — the fork
+#   inherits .goreleaser.yaml and release_files/ but no release automation, so
+#   a fork with no workflow produces no artifacts. This adds one.
+#
+#   goreleaser already builds everything except the macOS installer: universal
+#   darwin binaries, plus deb and rpm via nfpms with the existing postinstall
+#   and preremove scripts. Only the .pkg wrapping, signing and notarization
+#   are new here.
+#
+# WHAT IT PRODUCES
+#   netbird_<v>_linux_{amd64,arm64}.rpm     ← ryzen, RHEL terminals
+#   netbird_<v>_linux_{amd64,arm64}.deb
+#   netbird_<v>_darwin_universal.pkg        ← signed + notarized, headless
+#
+# ⚠️ MACOS SIGNING IS NOT OPTIONAL. An unsigned or un-notarized package is
+#    blocked by Gatekeeper, and would also be refused by the fleet's Santa
+#    rules and System Extensions profile. Without the secrets below the macOS
+#    job fails deliberately rather than shipping something that cannot install.
+#
+# REQUIRED SECRETS
+#   MACOS_CERT_P12_BASE64        Developer ID Application + Installer, .p12,
+#                                base64. Both identities in one keychain import.
+#   MACOS_CERT_PASSWORD          password for that .p12
+#   MACOS_SIGN_APP_IDENTITY      "Developer ID Application: … (TEAMID)"
+#   MACOS_SIGN_INSTALLER_IDENTITY"Developer ID Installer: … (TEAMID)"
+#   MACOS_NOTARY_ISSUER_ID       App Store Connect API key — issuer UUID
+#   MACOS_NOTARY_KEY_ID          key id
+#   MACOS_NOTARY_KEY_P8          the .p8 contents
+#
+#   All require an Apple Developer Program membership ($99/yr), which also
+#   unblocks signing the CrewOps daemon and Tray — see ADR-009 in
+#   flowaccount.infrastructure.
+
+name: flowaccount release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, e.g. v0.76.3-fa.1"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: linux packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+
+      # --split so this job produces artifacts without needing the macOS
+      # signing secrets — the two platforms release independently.
+      - name: goreleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: release --clean --skip=publish,docker,sign --split
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/**/*.rpm
+            dist/**/*.deb
+          if-no-files-found: error
+
+  macos:
+    name: macos signed pkg
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+
+      - name: build universal binary
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /tmp/netbird_amd64 ./client
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/netbird_arm64 ./client
+          lipo -create -output /tmp/netbird /tmp/netbird_amd64 /tmp/netbird_arm64
+          lipo -info /tmp/netbird
+
+      # Fail loudly rather than silently producing an uninstallable package.
+      - name: check signing secrets
+        run: |
+          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD \
+                   MACOS_SIGN_APP_IDENTITY MACOS_SIGN_INSTALLER_IDENTITY \
+                   MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY_P8; do
+            eval "val=\${$v}"
+            [ -n "$val" ] || { echo "::error::$v is not set. See the header of this workflow."; exit 1; }
+          done
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_APP_IDENTITY: ${{ secrets.MACOS_SIGN_APP_IDENTITY }}
+          MACOS_SIGN_INSTALLER_IDENTITY: ${{ secrets.MACOS_SIGN_INSTALLER_IDENTITY }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+
+      - name: import certificates
+        run: |
+          KEYCHAIN=build.keychain
+          security create-keychain -p "" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "" "$KEYCHAIN"
+          security set-keychain-settings -t 3600 -u "$KEYCHAIN"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > /tmp/cert.p12
+          security import /tmp/cert.p12 -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$KEYCHAIN"
+          rm -f /tmp/cert.p12
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+
+      - name: notarytool credentials
+        run: |
+          printf '%s' "$MACOS_NOTARY_KEY_P8" > /tmp/notary.p8
+          xcrun notarytool store-credentials fa-notary \
+            --key /tmp/notary.p8 --key-id "$MACOS_NOTARY_KEY_ID" \
+            --issuer "$MACOS_NOTARY_ISSUER_ID"
+          rm -f /tmp/notary.p8
+        env:
+          MACOS_NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+
+      - name: build signed pkg
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          ./release_files/darwin_pkg_headless/build-pkg.sh \
+            /tmp/netbird "$VERSION" "netbird_${VERSION}_darwin_universal.pkg"
+        env:
+          MACOS_SIGN_APP_IDENTITY: ${{ secrets.MACOS_SIGN_APP_IDENTITY }}
+          MACOS_SIGN_INSTALLER_IDENTITY: ${{ secrets.MACOS_SIGN_INSTALLER_IDENTITY }}
+          MACOS_NOTARY_KEYCHAIN_PROFILE: fa-notary
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-package
+          path: "*.pkg"
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: checksums
+        run: |
+          find artifacts -type f \( -name '*.pkg' -o -name '*.rpm' -o -name '*.deb' \) \
+            -exec shasum -a 256 {} \; > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/**/*.pkg
+            artifacts/**/*.rpm
+            artifacts/**/*.deb
+            SHA256SUMS
+          generate_release_notes: true
